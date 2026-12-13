@@ -192,6 +192,7 @@ pub fn set_p2p_cleanup(cleanup: P2pCleanup) {
 pub(crate) struct Context {
     pub endpoint: String,
     pub address: Option<SocketAddrV4>,
+    initial_address: Option<SocketAddrV4>,
     pub wifi_direct: Option<WifiDirectOffer>,
     pub port: u16,
     pending: Pending,
@@ -199,14 +200,14 @@ pub(crate) struct Context {
 }
 
 impl Context {
-    pub fn new(endpoint: [u8; 4], port: u16) -> Self {
+    fn detect_lan_address(port: u16) -> Option<SocketAddrV4> {
         let interface = std::env::var("RQS_LAN_ROUTE")
             .ok()
             .and_then(|r| r.split_once('%').map(|(_, i)| i.to_owned()));
         let bluetooth_only = Connector::from_env()
             .ok()
             .is_some_and(|connector| connector.is_bluetooth());
-        let address = get_if_addrs::get_if_addrs()
+        get_if_addrs::get_if_addrs()
             .ok()
             .filter(|_| !bluetooth_only && std::env::var("RQS_SKIP_LAN").as_deref() != Ok("1"))
             .and_then(|interfaces| {
@@ -222,15 +223,27 @@ impl Context {
                         _ => None,
                     }
                 })
-            });
+            })
+    }
+
+    pub fn new(endpoint: [u8; 4], port: u16) -> Self {
+        let address = Self::detect_lan_address(port);
         Self {
             endpoint: String::from_utf8_lossy(&endpoint).into(),
             address,
+            initial_address: address,
             wifi_direct: None,
             port,
             pending: Arc::default(),
             failed_lan: Arc::default(),
         }
+    }
+
+    pub(crate) fn current_lan_address(&self) -> Option<SocketAddrV4> {
+        if self.address != self.initial_address {
+            return self.address;
+        }
+        Self::detect_lan_address(self.port)
     }
 
     fn remember_lan_failure(&self, remote: &str) {
@@ -322,6 +335,7 @@ pub(crate) struct Upgrade {
     pub lan_failed: bool,
     pub lan_attempted: bool,
     pub direct_failed: bool,
+    p2p_client_prepared: bool,
     pub direct_offered: Option<WifiDirectOffer>,
     direct_preparation: Option<tokio::task::JoinHandle<Option<WifiDirectOffer>>>,
     preparation_started: bool,
@@ -352,6 +366,7 @@ impl Drop for Upgrade {
         if self.direct_offered.is_some()
             || self.direct_requested
             || self.preparation_started
+            || self.p2p_client_prepared
             || matches!(
                 self.active_medium,
                 Some(Medium::WifiDirect | Medium::WifiHotspot)
@@ -473,7 +488,7 @@ impl Upgrade {
 
         // 1. Primary receiver offer: local Wi-Fi LAN if available and not yet failed/attempted.
         if !self.lan_attempted && !self.lan_failed && self.direct_offered.is_none() {
-            if let Some(address) = context.address {
+            if let Some(address) = context.current_lan_address() {
                 let remote = self.remote.as_deref().unwrap_or("").to_owned();
                 let (tx, rx) = oneshot::channel();
                 let mut pending = context.pending.lock().unwrap();
@@ -879,6 +894,7 @@ impl Upgrade {
                             );
                             return Ok(self.retain_bluetooth(path));
                         }
+                        self.p2p_client_prepared = true;
                         SocketAddrV4::new(req.gateway, req.port)
                     }
                     _ => {
@@ -904,6 +920,20 @@ impl Upgrade {
                 let mut socket = match connection {
                     Ok(socket) => Transport::new(socket),
                     Err(error) => {
+                        if matches!(path.medium(), Medium::WifiDirect | Medium::WifiHotspot) {
+                            warn!(
+                                "Wi-Fi {:?} handover to {address} failed: {error:#}; cleaning up P2P client and retaining Bluetooth",
+                                path.medium()
+                            );
+                            if self.p2p_client_prepared {
+                                self.p2p_client_prepared = false;
+                                if let Some(cleanup) = P2P_CLEANUP.read().ok().and_then(|g| g.clone()) {
+                                    cleanup();
+                                }
+                            }
+                            self.direct_failed = true;
+                            return Ok(self.retain_bluetooth(path));
+                        }
                         warn!(
                             "Wi-Fi handover to {address} failed; checking Wi-Fi Direct fallback: {error:#}"
                         );
@@ -1045,7 +1075,9 @@ impl Upgrade {
                             .context
                             .as_ref()
                             .context("Missing failed upgrade context")?;
-                        if self.direct_offered.is_some() || context.address != Some(address) {
+                        if self.direct_offered.is_some()
+                            || context.current_lan_address() != Some(address)
+                        {
                             bail!("Unsolicited or mismatched upgrade failure");
                         }
                         context.remember_lan_failure(self.remote.as_deref().unwrap_or(""));

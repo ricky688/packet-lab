@@ -54,6 +54,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
 const SANITY_DURATION: Duration = Duration::from_micros(10);
+const BLUETOOTH_FILE_CHUNK: usize = 8 * 1024;
+const BLUETOOTH_FINISH_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum OutboundPayload {
@@ -601,19 +603,39 @@ impl OutboundRequest {
                 .bandwidth_upgrade_negotiation
                 .as_ref()
                 .ok_or_else(|| anyhow!("Missing upgrade negotiation"))?;
+            use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+            let new_offer = matches!(
+                packet.event_type(),
+                EventType::UpgradePathAvailable | EventType::UpgradePathRequest
+            );
+            let finishing_on_bluetooth = new_offer
+                && self.state.state == TransferState::SendingFiles
+                && self.upgrade.bluetooth
+                && !self.upgrade.complete
+                && !self.upgrade.last_sent
+                && self.upgrade.next.is_none()
+                && self.upgrade.waiting.is_none()
+                && !self.upgrade.direct_requested
+                && self.state.transfer_metadata.as_ref().is_some_and(|metadata| {
+                    let remaining = metadata.total_bytes.saturating_sub(metadata.ack_bytes);
+                    (1..=BLUETOOTH_FINISH_BYTES).contains(&remaining)
+                });
+            if new_offer && (self.completion_deadline.is_some() || finishing_on_bluetooth) {
+                // Finish the last few chunks on the encrypted channel already in use.
+                debug!("Declining {:?} near payload completion", packet.event_type());
+                let mut failure = crate::bwu::event(EventType::UpgradeFailure);
+                failure
+                    .v1
+                    .as_mut()
+                    .unwrap()
+                    .bandwidth_upgrade_negotiation
+                    .as_mut()
+                    .unwrap()
+                    .upgrade_path_info = packet.upgrade_path_info.clone();
+                self.encrypt_and_send(&failure).await?;
+                return Ok(());
+            }
             if self.completion_deadline.is_some() {
-                use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
-                if matches!(
-                    packet.event_type(),
-                    EventType::UpgradePathAvailable | EventType::UpgradePathRequest
-                ) {
-                    debug!(
-                        "Declining late {:?} after all payload chunks have already been sent",
-                        packet.event_type()
-                    );
-                    let failure = crate::bwu::event(EventType::UpgradeFailure);
-                    self.encrypt_and_send(&failure).await?;
-                }
                 return Ok(());
             }
             match self.upgrade.handle(packet).await? {
@@ -1383,7 +1405,7 @@ impl OutboundRequest {
                             }
 
                             let chunk_size = if self.upgrade.bluetooth && !self.upgrade.complete {
-                                8 * 1024
+                                BLUETOOTH_FILE_CHUNK
                             } else {
                                 512 * 1024
                             };
@@ -2491,6 +2513,37 @@ mod tests {
         drain_payload(&mut peer).await;
         assert_eq!(sender.state.state, TransferState::SendingFiles);
         assert!(sender.upgrade.deadline.is_none());
+    }
+
+    #[tokio::test]
+    async fn late_offer_does_not_interrupt_the_last_bluetooth_chunks() {
+        use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+
+        let (mut sender, mut peer) = text_sender().await;
+        sender.upgrade.bluetooth = true;
+        sender.state.state = TransferState::SendingFiles;
+        let metadata = sender.state.transfer_metadata.as_mut().unwrap();
+        metadata.total_bytes = 64 * 1024;
+        metadata.ack_bytes = 32 * 1024;
+        let offer = crate::bwu::event(EventType::UpgradePathAvailable);
+
+        // The offer has no path. Reaching the upgrade handler would return an error.
+        sender.process_offline_frame(&offer).await.unwrap();
+        let reply_length = tokio::time::timeout(Duration::from_secs(1), peer.read_u32())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply_length > 0);
+        assert!(sender.upgrade.next.is_none());
+        assert!(sender.completion_deadline.is_none());
+
+        sender.state.transfer_metadata.as_mut().unwrap().total_bytes =
+            32 * 1024 + BLUETOOTH_FINISH_BYTES + 1;
+        assert!(
+            sender.process_offline_frame(&offer).await.unwrap_err()
+                .to_string()
+                .contains("Missing upgrade path")
+        );
     }
 
     #[tokio::test]

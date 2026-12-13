@@ -22,7 +22,7 @@ use crate::constants::packet_log_path;
 use crate::dbus;
 use crate::ext::MessageExt;
 use crate::objects::{self, SendRequestState};
-use crate::objects::{TransferState, UserAction};
+use crate::objects::UserAction;
 use crate::utils::toast::add_toast;
 use crate::utils::{SignalBlockGuard, default_download_folder, is_url, strip_user_home_prefix};
 use crate::{monitors, tokio_runtime, widgets};
@@ -1587,30 +1587,19 @@ impl Window {
                 tracing::info!("Refreshing recipients");
 
                 {
-                    let mut recipients_to_remove = imp
+                    let recipients_to_remove = imp
                         .recipient_model
                         .iter::<SendRequestState>()
                         .enumerate()
-                        .filter_map(|(pos, it)| it.ok().and_then(|it| Some((pos, it))))
-                        .filter(|(_, it)| match it.transfer_state() {
-                            TransferState::Queued
-                            | TransferState::RequestedForConsent
-                            | TransferState::OngoingTransfer => false,
-                            TransferState::AwaitingConsentOrIdle
-                            | TransferState::Failed
-                            | TransferState::Done => true,
-                        })
+                        .filter_map(|(pos, request)| request.ok().map(|request| (pos, request)))
+                        .filter(|(_, request)| !request.is_active())
                         .collect::<Vec<_>>();
-                    recipients_to_remove.sort_by_key(|(pos, _)| *pos);
-
-                    let mut items_removed = 0;
-                    let mut guard = imp.send_transfers_id_cache.blocking_lock();
-                    for (pos, obj) in recipients_to_remove {
-                        let actual_pos = pos - items_removed;
-
-                        imp.recipient_model.remove(actual_pos as u32);
-                        let removed_model_item = guard.remove(&obj.endpoint_info().id);
-                        items_removed += 1;
+                    // A recipient can have both a LAN key and a Bluetooth key in the cache.
+                    imp.send_transfers_id_cache
+                        .blocking_lock()
+                        .retain(|_, request| request.is_active());
+                    for (pos, obj) in recipients_to_remove.into_iter().rev() {
+                        imp.recipient_model.remove(pos as u32);
 
                         tracing::debug!(
                             endpoint_info = %obj.endpoint_info(),
@@ -1622,8 +1611,7 @@ impl Window {
                                     .as_ref()
                                     .map(|msg| &msg.state),
                             ),
-                            model_item_pos = actual_pos,
-                            was_model_item_cached = removed_model_item.is_some(),
+                            model_item_pos = pos,
                             "Removed recipient card"
                         );
                     }
@@ -2230,26 +2218,19 @@ impl Window {
                 };
 
                 let restart_conn = conn.clone();
-                glib::spawn_future_local(clone!(
-                    #[weak]
-                    this,
-                    async move {
-                        let result: anyhow::Result<()> = async {
-                            let mut restarts = monitors::bluez_restarts(&restart_conn).await?;
+                let (bluez_tx, mut bluez_rx) = watch::channel(());
+                glib::spawn_future_local(async move {
+                    match monitors::bluez_restarts(&restart_conn).await {
+                        Ok(mut restarts) => {
                             while restarts.next().await.is_some() {
-                                // A new daemon has lost all application-owned profiles and advertisements.
-                                glib::timeout_future_seconds(2).await;
-                                tracing::warn!("BlueZ restarted; rebuilding Nearby Bluetooth registrations");
-                                this.restart_rqs_service().await
-                                    .map_err(|error| anyhow!("Restarting Nearby failed: {error:?}"))?;
+                                if bluez_tx.send(()).is_err() {
+                                    break;
+                                }
                             }
-                            Ok(())
-                        }.await;
-                        if let Err(error) = result {
-                            tracing::error!("BlueZ restart monitor stopped: {error:#}");
                         }
+                        Err(error) => tracing::error!("BlueZ restart monitor stopped: {error:#}"),
                     }
-                ));
+                });
 
                 let bluetooth_initial_state = monitors::is_bluetooth_powered(&conn)
                     .await
@@ -2299,7 +2280,7 @@ impl Window {
                             #[allow(unused)]
                             let mut is_state_changed = None;
 
-                            tokio::select! {
+                            let restart_reason = tokio::select! {
                                 Ok(_) = network_rx.changed() => {
                                     let v = *network_rx.borrow_and_update();
                                     let prev = imp.network_state.get();
@@ -2311,57 +2292,12 @@ impl Window {
                                     is_state_changed = (prev != v).then_some(ChangedState::Network);
                                     imp.network_state.set(v);
 
-                                    // When network transitions from offline to online
-                                    if was_online_once && prev != v && !prev && v {
-                                        if let Some(ctk) = restart_ctk.take() {
-                                            ctk.cancel();
-                                        }
-
-                                        let ctk = CancellationToken::new();
-                                        restart_ctk = Some(ctk.clone());
-
-                                        glib::spawn_future_local(clone!(
-                                            #[weak]
-                                            this,
-                                            async move {
-                                                tokio::select! {
-                                                    _ = ctk.cancelled() => return,
-                                                    _ = glib::timeout_future_seconds(2) => {}
-                                                }
-
-                                                let mut deferred_once = false;
-                                                while !this.is_no_file_being_send()
-                                                    || !this.is_no_file_being_received().await
-                                                {
-                                                    if !deferred_once {
-                                                        tracing::info!(
-                                                            "Active transfer in progress; \
-                                                            deferring RQS restart until transfer completes"
-                                                        );
-                                                        deferred_once = true;
-                                                    }
-
-                                                    tokio::select! {
-                                                        _ = ctk.cancelled() => return,
-                                                        _ = glib::timeout_future_seconds(1) => {}
-                                                    }
-                                                }
-
-                                                tracing::info!(
-                                                    "Network reconnected; restarting RQS service"
-                                                );
-                                                _ = this.restart_rqs_service().await;
-
-                                                let was_discovery_on =
-                                                    this.imp().is_mdns_discovery_on.get();
-                                                this.start_mdns_discovery(Some(was_discovery_on));
-                                            }
-                                        ));
-                                    }
-
+                                    let reason = (was_online_once && !prev && v)
+                                        .then_some("Network reconnected");
                                     if v {
                                         was_online_once = true;
                                     }
+                                    reason
                                 }
                                 Ok(_) = bluetooth_rx.changed() => {
                                     let v = *bluetooth_rx.borrow_and_update();
@@ -2369,8 +2305,43 @@ impl Window {
 
                                     is_state_changed = (prev != v).then_some(ChangedState::Bluetooth);
                                     imp.bluetooth_state.set(v);
+                                    (!prev && v).then_some("Bluetooth restored")
                                 }
+                                Ok(_) = bluez_rx.changed() => Some("BlueZ restarted"),
                             };
+
+                            if let Some(reason) = restart_reason {
+                                if let Some(ctk) = restart_ctk.take() {
+                                    ctk.cancel();
+                                }
+
+                                let ctk = CancellationToken::new();
+                                restart_ctk = Some(ctk.clone());
+                                glib::spawn_future_local(clone!(
+                                    #[weak]
+                                    this,
+                                    async move {
+                                        tokio::select! {
+                                            _ = ctk.cancelled() => return,
+                                            _ = glib::timeout_future_seconds(2) => {}
+                                        }
+
+                                        while !this.is_no_file_being_send()
+                                            || !this.is_no_file_being_received().await
+                                        {
+                                            tokio::select! {
+                                                _ = ctk.cancelled() => return,
+                                                _ = glib::timeout_future_seconds(1) => {}
+                                            }
+                                        }
+
+                                        tracing::info!(%reason, "Restarting Nearby service");
+                                        _ = this.restart_rqs_service().await;
+                                        let was_discovery_on = this.imp().is_mdns_discovery_on.get();
+                                        this.start_mdns_discovery(Some(was_discovery_on));
+                                    }
+                                ));
+                            }
 
                             if let Some(changed_state) = is_state_changed {
                                 match changed_state {
@@ -2945,6 +2916,19 @@ mod tests {
         assert_eq!(fresh.endpoint_info().id, "test-peer");
         assert_ne!(fresh, previous, "A cached endpoint must get fresh state for a new payload");
         assert_eq!(fresh.imp().alt_endpoint_info.borrow().as_ref().unwrap().id, alternate.id);
+
+        let active = SendRequestState::new();
+        active.set_transfer_state(objects::TransferState::Queued);
+        imp.recipient_model.append(&active);
+        imp.send_transfers_id_cache.blocking_lock().insert("active".into(), active.clone());
+        imp.root_stack.set_visible_child_name("rqs_error_status_page");
+        imp.is_mdns_discovery_on.set(false);
+        imp.select_recipient_refresh_button.emit_clicked();
+        assert_eq!(imp.recipient_model.n_items(), 1);
+        assert_eq!(imp.recipient_model.item(0).unwrap(), active.upcast::<glib::Object>());
+        assert_eq!(imp.send_transfers_id_cache.blocking_lock().len(), 1,
+            "Refresh must remove all aliases for idle recipients");
+
         std::fs::remove_dir_all(directory).unwrap();
         imp.is_mdns_discovery_on.set(false);
         window.destroy();

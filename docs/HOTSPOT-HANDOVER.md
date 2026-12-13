@@ -59,11 +59,18 @@ reception remains available. Set `RQS_BLE_L2CAP=0` before launching Packet Lab t
 use Classic Bluetooth reception for compatibility. The Classic discovery path
 can trigger a system pairing prompt. Outgoing Bluetooth transfers use RFCOMM.
 
-On the tested Samsung, two 64 KiB transfers completed in both directions with
-matching SHA-256 while phone-to-Linux LAN TCP was unavailable. Neither transfer
-required manually accepting or saving a Bluetooth pairing. A separate GATT
-pairing prompt still appeared during reception and could be left unanswered.
-Both files travelled over Bluetooth in this test.
+BlueZ can initiate reverse service discovery on an incoming BLE connection and
+trigger a system pairing prompt after the Quick Share session has started. On
+BlueZ 5.88, setting `ReverseServiceDiscovery = false` under `[General]` in
+`/etc/bluetooth/main.conf` and restarting Bluetooth prevented that prompt in
+the Samsung-to-Linux BLE test. The receiver accepted the transfer in Packet Lab
+and the 64 KiB file's SHA-256 matched. This is a host-wide BlueZ setting and a
+Bluetooth restart can briefly disconnect peripherals. Remove the setting or
+set it to `true` and restart Bluetooth to restore default reverse discovery.
+
+In the reverse Linux-to-Samsung test, RFCOMM handed over to Wi-Fi Direct and
+the received file matched. Android briefly reported Classic Bluetooth bonding
+in progress, then returned to unbonded without requiring a system confirmation.
 
 ## Validation and limits
 

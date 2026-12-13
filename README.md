@@ -10,13 +10,59 @@ window is open, including after closing the recipient picker. You still choose a
 recipient and confirm incoming files. Receive visibility can be disabled in Preferences;
 bringing the app to the foreground enables it again.
 
-## AppImage alpha
+## AppImage alpha (Quick Start on Any Linux PC)
 
-The x86_64 AppImage bundles the GTK/libadwaita runtime for the Ubuntu 24.04 /
-glibc 2.39 baseline. Mark it executable, then launch it. Bluetooth/network system
-services and drivers remain host requirements. See [AppImage instructions](docs/APPIMAGE.md)
-for checksum verification, Nemo/Thunar integration, optional network helper setup
-and the build recipe. Compatibility is limited to the systems actually tested.
+The x86_64 AppImage bundles the GTK 4.22 / libadwaita 1.9 runtime for the Ubuntu 24.04 /
+glibc 2.39 baseline. Bluetooth/network system services and drivers remain host requirements.
+See [AppImage instructions](docs/APPIMAGE.md) for full details and build recipes.
+
+### 1. Download and run
+
+```sh
+sha256sum -c Packet_Lab-0.1.0-alpha.1-x86_64.AppImage.sha256
+chmod +x Packet_Lab-0.1.0-alpha.1-x86_64.AppImage
+./Packet_Lab-0.1.0-alpha.1-x86_64.AppImage
+```
+
+If FUSE is unavailable on your system, run:
+
+```sh
+./Packet_Lab-0.1.0-alpha.1-x86_64.AppImage --appimage-extract-and-run
+```
+
+### 2. Install host dependencies & Wi-Fi Direct / AP-isolation helper (recommended)
+
+Basic Wi-Fi LAN and Bluetooth transfers work out of the box. For fast **5 GHz Wi-Fi Direct**
+upgrades and **AP-isolated / campus / hotel Wi-Fi** transfers (while keeping your active Wi-Fi
+and VPN connected), install the host network tools and the scoped root helper once:
+
+- **Arch Linux**: `sudo pacman -S --needed python-gobject iw iproute2 wpa_supplicant dnsmasq iptables bluez networkmanager`
+- **Ubuntu / Debian**: `sudo apt install python3-gi iw iproute2 wpasupplicant dnsmasq-base iptables bluez network-manager`
+- **Fedora**: `sudo dnf install python3-gobject iw iproute wpa_supplicant dnsmasq iptables bluez NetworkManager`
+
+Then extract and install the privileged helper from the AppImage (re-run this step into a new
+folder whenever you upgrade to a newer AppImage release):
+
+```sh
+./Packet_Lab-0.1.0-alpha.1-x86_64.AppImage --extract-network-helper ./packet-lab-network-helper
+sudo /usr/bin/python3 -I ./packet-lab-network-helper/install-network-helper.py --user "$USER"
+```
+
+### 3. Stop unsolicited Android Bluetooth pairing popups (recommended)
+
+BlueZ can trigger a reverse GATT service discovery pairing prompt during Zero-Pairing Quick Share
+transfers. To prevent this prompt, add `ReverseServiceDiscovery = false` under `[General]` in
+`/etc/bluetooth/main.conf` and restart Bluetooth:
+
+```sh
+sudo systemctl restart bluetooth
+```
+
+### 4. Firewall (if enabled)
+
+If you use `ufw` or `firewalld`, enable **Static Port** (e.g. `9300`) in Packet Lab Preferences
+and allow inbound **TCP 9300** (file transfer) and **UDP 5353** (mDNS LAN discovery) on your
+local network.
 
 ## Run the native test bundle
 

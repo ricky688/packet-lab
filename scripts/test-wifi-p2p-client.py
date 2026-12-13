@@ -28,7 +28,9 @@ class ClientTests(unittest.TestCase):
     def test_scan_frequency_falls_back_to_all_channels_after_targeted_attempts(self):
         self.assertEqual(client.scan_frequency_for_attempt(5745, 0), 5745)
         self.assertEqual(client.scan_frequency_for_attempt(5745, 1), 5745)
-        self.assertEqual(client.scan_frequency_for_attempt(5745, 2), 0)
+        self.assertEqual(client.scan_frequency_for_attempt(5745, 2), 5745)
+        self.assertEqual(client.scan_frequency_for_attempt(5745, 3), 5745)
+        self.assertEqual(client.scan_frequency_for_attempt(5745, 4), 0)
         self.assertEqual(client.scan_frequency_for_attempt(0, 0), 0)
 
     def test_group_started_negotiated_address_is_used_without_dhcp(self):

@@ -69,7 +69,7 @@ def group_properties(ssid, psk, go_address):
 
 
 def scan_frequency_for_attempt(frequency, attempt):
-    if frequency and attempt < 2:
+    if frequency and attempt < 4:
         return frequency
     return 0
 
@@ -174,24 +174,31 @@ def run(parent, probe=False):
         raise RuntimeError('P2P lock is not root-owned')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     events = []
+    finished = []
 
     def started(_bus, _sender, _path, _interface, _signal, params, *_data):
         properties = params.unpack()[0]
         if properties.get('role') == 'client':
             events.append(properties)
 
+    def group_finished(_bus, _sender, _path, _interface, _signal, params, *_data):
+        properties = params.unpack()[0]
+        if properties.get('role') == 'client':
+            finished.append(properties)
+
     subscription = bus.signal_subscribe(SERVICE, P2P, 'GroupStarted', None, None,
         Gio.DBusSignalFlags.NONE, started, None)
+    finish_subscription = bus.signal_subscribe(SERVICE, P2P, 'GroupFinished', None, None,
+        Gio.DBusSignalFlags.NONE, group_finished, None)
     profile = group_iface = nm_profile = nm_active = None
     stop_find = None
     try:
         device = next(path for path in nmcall(NMROOT, NM, 'GetDevices')
                       if nmget(path, NM + '.Device', 'Interface') == 'p2p-dev-' + parent)
         # A station SSID scan can see the group without creating a supplicant P2P peer.
+        # wpa_supplicant D-Bus P2PDevice.Find only accepts Timeout, DiscoveryType, RequestedDeviceTypes.
         find_options = {'Timeout': GLib.Variant('i', 12),
                         'DiscoveryType': GLib.Variant('s', 'progressive')}
-        if frequency:
-            find_options['freq'] = GLib.Variant('i', frequency)
         try:
             call(parent_path, P2P, 'Find', '(a{sv})', (find_options,))
             stop_find = (call, parent_path, P2P)
@@ -203,6 +210,7 @@ def run(parent, probe=False):
                 pass  # Discovery may already be running for another request.
         scan_interfaces = [path for path in get(ROOT, SERVICE, 'Interfaces') if
                            get(path, SERVICE + '.Interface', 'Ifname') in (parent, 'p2p-dev-' + parent)]
+        p2p_dev_path = next((path for path in scan_interfaces if path != parent_path), None)
         # Find the GO's P2P address from the exact authenticated SSID, never a Bluetooth MAC/name.
         end, peer = time.monotonic() + 12, None
         scan_sent, ssid_seen, address_seen = False, False, False
@@ -210,10 +218,18 @@ def run(parent, probe=False):
         scan_error = None
         while time.monotonic() < end:
             now = time.monotonic()
-            if not address_seen and (scan_attempts == 0 or now - last_scan_at >= 1.5):
+            if not peer and (scan_attempts == 0 or now - last_scan_at >= 1.5):
                 try:
                     target_freq = scan_frequency_for_attempt(frequency, scan_attempts)
-                    if scan_group(call, get, parent_path, ssid, target_freq):
+                    scanned = False
+                    if not address_seen:
+                        scanned = scan_group(call, get, parent_path, ssid, target_freq)
+                    if p2p_dev_path and target_freq:
+                        try:
+                            scanned = scan_group(call, get, p2p_dev_path, ssid, target_freq) or scanned
+                        except RuntimeError:
+                            pass
+                    if scanned:
                         scan_sent = True
                         scan_attempts += 1
                         last_scan_at = now
@@ -314,10 +330,17 @@ def run(parent, probe=False):
         else:
             raise RuntimeError('NetworkManager P2P address did not become ready')
         print('READY\t' + iface, flush=True)
-        # The app closes this pipe on completion, failure, or process exit.
-        select.select([sys.stdin], [], [])
+        # The app closes this pipe on completion, failure, or process exit; also exit if GO ends session.
+        context = GLib.MainContext.default()
+        while not finished:
+            ready, _, _ = select.select([sys.stdin], [], [], 0.25)
+            if ready:
+                break
+            while context.pending():
+                context.iteration(False)
     finally:
         bus.signal_unsubscribe(subscription)
+        bus.signal_unsubscribe(finish_subscription)
         if stop_find:
             try:
                 stop, path, interface = stop_find
