@@ -131,6 +131,16 @@ impl InboundRequest {
                             debug!("inbound: got: {:?}", channel_msg);
                             match action {
                                 TransferAction::ConsentAccept => {
+                                    let small_payload = self
+                                        .state
+                                        .transfer_metadata
+                                        .as_ref()
+                                        .is_some_and(|m| m.total_bytes < 512 * 1024);
+                                    if small_payload && self.upgrade.bluetooth && !self.upgrade.complete {
+                                        // Avoid multi-second Wi-Fi Direct/Hotspot setup for small payloads;
+                                        // fast Wi-Fi LAN can still be tried if available.
+                                        self.upgrade.direct_failed = true;
+                                    }
                                     let wants_upgrade = self
                                         .state
                                         .transfer_metadata
@@ -142,7 +152,9 @@ impl InboundRequest {
                                                         .upgrade
                                                         .context
                                                         .as_ref()
-                                                        .is_some_and(|c| c.address.is_some()))
+                                                        .is_some_and(|c| {
+                                                            c.current_lan_address().is_some()
+                                                        }))
                                         });
                                     if self.upgrade.bluetooth
                                         && !self.upgrade.complete

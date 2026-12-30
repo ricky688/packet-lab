@@ -56,6 +56,8 @@ const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
 const SANITY_DURATION: Duration = Duration::from_micros(10);
 const BLUETOOTH_FILE_CHUNK: usize = 8 * 1024;
 const BLUETOOTH_FINISH_BYTES: u64 = 64 * 1024;
+// Switching to Wi-Fi Direct/Hotspot takes several seconds; keep small remaining transfers on Bluetooth.
+const WIFI_DIRECT_MIN_REMAINING_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum OutboundPayload {
@@ -603,11 +605,24 @@ impl OutboundRequest {
                 .bandwidth_upgrade_negotiation
                 .as_ref()
                 .ok_or_else(|| anyhow!("Missing upgrade negotiation"))?;
-            use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+            use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+                EventType, upgrade_path_info::Medium as UpgradeMedium,
+            };
             let new_offer = matches!(
                 packet.event_type(),
                 EventType::UpgradePathAvailable | EventType::UpgradePathRequest
             );
+            let is_direct_offer = packet.upgrade_path_info.as_ref().is_some_and(|path| {
+                matches!(
+                    path.medium(),
+                    UpgradeMedium::WifiDirect | UpgradeMedium::WifiHotspot
+                )
+            });
+            let remaining_threshold = if is_direct_offer {
+                WIFI_DIRECT_MIN_REMAINING_BYTES
+            } else {
+                BLUETOOTH_FINISH_BYTES
+            };
             let finishing_on_bluetooth = new_offer
                 && self.state.state == TransferState::SendingFiles
                 && self.upgrade.bluetooth
@@ -618,11 +633,14 @@ impl OutboundRequest {
                 && !self.upgrade.direct_requested
                 && self.state.transfer_metadata.as_ref().is_some_and(|metadata| {
                     let remaining = metadata.total_bytes.saturating_sub(metadata.ack_bytes);
-                    (1..=BLUETOOTH_FINISH_BYTES).contains(&remaining)
+                    (1..=remaining_threshold).contains(&remaining)
                 });
             if new_offer && (self.completion_deadline.is_some() || finishing_on_bluetooth) {
-                // Finish the last few chunks on the encrypted channel already in use.
-                debug!("Declining {:?} near payload completion", packet.event_type());
+                // Finish small or nearly-complete transfers on the encrypted Bluetooth channel already in use.
+                info!(
+                    "Declining {:?} (direct={is_direct_offer}, threshold={remaining_threshold}) to finish on Bluetooth",
+                    packet.event_type()
+                );
                 let mut failure = crate::bwu::event(EventType::UpgradeFailure);
                 failure
                     .v1

@@ -129,9 +129,11 @@ fn should_retry_legacy_discovery(stderr: &str) -> bool {
 }
 
 fn legacy_attempt_frequencies(requested: Option<i32>) -> Vec<i32> {
+    // wifi-p2p-client-helper.py already escalates from targeted channel scans to a full-band scan
+    // within a single 12s window; spawning a second 12s pass would outlive Android's ~15s GO window.
     match requested {
-        Some(freq) if freq > 0 => vec![freq, 0],
-        _ => vec![0, 0],
+        Some(freq) if freq > 0 => vec![freq],
+        _ => vec![0],
     }
 }
 
@@ -1042,9 +1044,9 @@ mod tests {
         assert!(!should_retry_legacy_discovery(
             "P2P client helper: RuntimeError: NetworkManager P2P address did not become ready"
         ));
-        assert_eq!(legacy_attempt_frequencies(Some(5745)), vec![5745, 0]);
-        assert_eq!(legacy_attempt_frequencies(Some(0)), vec![0, 0]);
-        assert_eq!(legacy_attempt_frequencies(None), vec![0, 0]);
+        assert_eq!(legacy_attempt_frequencies(Some(5745)), vec![5745]);
+        assert_eq!(legacy_attempt_frequencies(Some(0)), vec![0]);
+        assert_eq!(legacy_attempt_frequencies(None), vec![0]);
     }
 
     #[tokio::test]

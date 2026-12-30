@@ -161,6 +161,46 @@ mod imp {
             {
                 return ControlFlow::Break(glib::ExitCode::SUCCESS);
             }
+            if options.contains("send")
+                && app.register(gio::Cancellable::NONE).is_ok()
+                && app.is_remote()
+            {
+                if let Ok(Some(files)) = options.lookup::<Vec<std::path::PathBuf>>("send") {
+                    let paths = files
+                        .into_iter()
+                        .map(|p| {
+                            std::fs::canonicalize(&p)
+                                .unwrap_or(p)
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                        .collect::<Vec<_>>();
+                    if !paths.is_empty() {
+                        if let (Some(conn), Some(obj_path)) =
+                            (app.dbus_connection(), app.dbus_object_path())
+                        {
+                            let params = (
+                                "send-files",
+                                vec![paths.to_variant()],
+                                std::collections::HashMap::<String, glib::Variant>::new(),
+                            )
+                                .to_variant();
+                            let _ = conn.call_sync(
+                                Some(APP_ID),
+                                &format!("{obj_path}/Share"),
+                                "org.gtk.Actions",
+                                "Activate",
+                                Some(&params),
+                                None,
+                                gio::DBusCallFlags::NONE,
+                                5000,
+                                gio::Cancellable::NONE,
+                            );
+                            return ControlFlow::Break(glib::ExitCode::SUCCESS);
+                        }
+                    }
+                }
+            }
             app.handle_command_line(options);
             self.parent_handle_local_options(options)
         }

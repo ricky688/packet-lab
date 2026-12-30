@@ -175,6 +175,7 @@ def run(parent, probe=False):
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     events = []
     finished = []
+    formation_failed = []
 
     def started(_bus, _sender, _path, _interface, _signal, params, *_data):
         properties = params.unpack()[0]
@@ -186,38 +187,53 @@ def run(parent, probe=False):
         if properties.get('role') == 'client':
             finished.append(properties)
 
+    def group_formation_failed(_bus, _sender, _path, _interface, _signal, params, *_data):
+        formation_failed.append(params.unpack())
+
     subscription = bus.signal_subscribe(SERVICE, P2P, 'GroupStarted', None, None,
         Gio.DBusSignalFlags.NONE, started, None)
     finish_subscription = bus.signal_subscribe(SERVICE, P2P, 'GroupFinished', None, None,
         Gio.DBusSignalFlags.NONE, group_finished, None)
+    failure_subscription = bus.signal_subscribe(SERVICE, P2P, 'GroupFormationFailure', None, None,
+        Gio.DBusSignalFlags.NONE, group_formation_failed, None)
     profile = group_iface = nm_profile = nm_active = None
     stop_find = None
     try:
         device = next(path for path in nmcall(NMROOT, NM, 'GetDevices')
                       if nmget(path, NM + '.Device', 'Interface') == 'p2p-dev-' + parent)
-        # A station SSID scan can see the group without creating a supplicant P2P peer.
-        # wpa_supplicant D-Bus P2PDevice.Find only accepts Timeout, DiscoveryType, RequestedDeviceTypes.
-        find_options = {'Timeout': GLib.Variant('i', 12),
-                        'DiscoveryType': GLib.Variant('s', 'progressive')}
-        try:
-            call(parent_path, P2P, 'Find', '(a{sv})', (find_options,))
-            stop_find = (call, parent_path, P2P)
-        except RuntimeError:
-            try:
-                nmcall(device, NM + '.Device.WifiP2P', 'StartFind', '(a{sv})', ({},))
-                stop_find = (nmcall, device, NM + '.Device.WifiP2P')
-            except RuntimeError:
-                pass  # Discovery may already be running for another request.
         scan_interfaces = [path for path in get(ROOT, SERVICE, 'Interfaces') if
                            get(path, SERVICE + '.Interface', 'Ifname') in (parent, 'p2p-dev-' + parent)]
         p2p_dev_path = next((path for path in scan_interfaces if path != parent_path), None)
+
+        def start_p2p_find():
+            nonlocal stop_find
+            if stop_find is not None:
+                return
+            # wpa_supplicant D-Bus P2PDevice.Find only accepts Timeout, DiscoveryType, RequestedDeviceTypes.
+            find_options = {'Timeout': GLib.Variant('i', 12),
+                            'DiscoveryType': GLib.Variant('s', 'progressive')}
+            try:
+                call(parent_path, P2P, 'Find', '(a{sv})', (find_options,))
+                stop_find = (call, parent_path, P2P)
+            except RuntimeError:
+                try:
+                    nmcall(device, NM + '.Device.WifiP2P', 'StartFind', '(a{sv})', ({},))
+                    stop_find = (nmcall, device, NM + '.Device.WifiP2P')
+                except RuntimeError:
+                    pass  # Discovery may already be running for another request.
+
+        if not frequency:
+            start_p2p_find()
         # Find the GO's P2P address from the exact authenticated SSID, never a Bluetooth MAC/name.
-        end, peer = time.monotonic() + 12, None
+        started_at = time.monotonic()
+        end, peer = started_at + 12, None
         scan_sent, ssid_seen, address_seen = False, False, False
         scan_attempts, last_scan_at = 0, 0.0
         scan_error = None
         while time.monotonic() < end:
             now = time.monotonic()
+            if stop_find is None and now - started_at >= 0.8:
+                start_p2p_find()
             if not peer and (scan_attempts == 0 or now - last_scan_at >= 1.5):
                 try:
                     target_freq = scan_frequency_for_attempt(frequency, scan_attempts)
@@ -287,13 +303,15 @@ def run(parent, probe=False):
         if frequency:
             args['frequency'] = GLib.Variant('i', frequency)
         call(parent_path, P2P, 'GroupAdd', '(a{sv})', (args,))
-        end = time.monotonic() + 20
+        end = time.monotonic() + 12
         iface = None
         properties = None
         while time.monotonic() < end:
             context = GLib.MainContext.default()
             while context.pending():
                 context.iteration(False)
+            if formation_failed or finished:
+                raise RuntimeError('P2P group formation failed')
             for event in events:
                 if bytes(get(event['group_object'], SERVICE + '.Group', 'SSID')) == ssid:
                     group_iface = event['interface_object']
@@ -341,6 +359,7 @@ def run(parent, probe=False):
     finally:
         bus.signal_unsubscribe(subscription)
         bus.signal_unsubscribe(finish_subscription)
+        bus.signal_unsubscribe(failure_subscription)
         if stop_find:
             try:
                 stop, path, interface = stop_find

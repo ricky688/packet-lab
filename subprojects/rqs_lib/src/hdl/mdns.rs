@@ -34,6 +34,8 @@ impl Visibility {
 
 pub struct MDnsServer {
     daemon: ServiceDaemon,
+    connector: crate::connection::Connector,
+    active_interfaces: Vec<String>,
     service_info: ServiceInfo,
     ble_receiver: Receiver<()>,
     visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
@@ -52,6 +54,7 @@ impl MDnsServer {
         let service_info = Self::build_service(endpoint_id, service_port, endpoint_info)?;
         let connector = crate::connection::Connector::from_env()?;
         let daemon = ServiceDaemon::new()?;
+        let mut active_interfaces = Vec::new();
         if let Some(interface) = connector.interface() {
             daemon.disable_interface(IfKind::All)?;
             if connector.is_bluetooth() {
@@ -60,10 +63,12 @@ impl MDnsServer {
                 );
             } else {
                 daemon.enable_interface(IfKind::Name(interface.to_owned()))?;
+                active_interfaces.push(interface.to_owned());
                 info!("{INNER_NAME}: advertising only on selected local interface {interface}");
             }
         } else {
-            let eligible = connector.eligible_lan_interfaces();
+            let mut eligible = connector.eligible_lan_interfaces();
+            eligible.sort();
             if !eligible.is_empty() {
                 daemon.disable_interface(IfKind::All)?;
                 for iface in &eligible {
@@ -73,16 +78,44 @@ impl MDnsServer {
                     "{INNER_NAME}: auto-selected physical LAN interfaces {:?} (excluding VPN/virtual)",
                     eligible
                 );
+                active_interfaces = eligible;
             }
         }
 
         Ok(Self {
             daemon,
+            connector,
+            active_interfaces,
             service_info,
             ble_receiver,
             visibility_sender,
             visibility_receiver,
         })
+    }
+
+    fn sync_lan_interfaces(
+        daemon: &ServiceDaemon,
+        connector: &crate::connection::Connector,
+        active_interfaces: &mut Vec<String>,
+    ) -> bool {
+        if connector.interface().is_some() {
+            return false;
+        }
+        let mut eligible = connector.eligible_lan_interfaces();
+        eligible.sort();
+        if eligible.is_empty() || eligible == *active_interfaces {
+            return false;
+        }
+        let _ = daemon.disable_interface(IfKind::All);
+        for iface in &eligible {
+            let _ = daemon.enable_interface(IfKind::Name(iface.clone()));
+        }
+        info!(
+            "{INNER_NAME}: updated physical LAN interfaces {:?} (excluding VPN/virtual)",
+            eligible
+        );
+        *active_interfaces = eligible;
+        true
     }
 
     pub async fn run(&mut self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
@@ -138,8 +171,17 @@ impl MDnsServer {
                     }
                 },
                 _ = resend_interval.tick() => {
+                    let interfaces_changed = Self::sync_lan_interfaces(
+                        &self.daemon,
+                        &self.connector,
+                        &mut self.active_interfaces,
+                    );
                     if visibility == Visibility::Visible || visibility == Visibility::Temporarily {
-                        let _ = self.daemon.register_resend(self.service_info.get_fullname());
+                        if interfaces_changed {
+                            let _ = self.daemon.register(self.service_info.clone());
+                        } else {
+                            let _ = self.daemon.register_resend(self.service_info.get_fullname());
+                        }
                     }
                 }
                 _ = interval.tick() => {
