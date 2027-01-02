@@ -54,10 +54,12 @@ type HmacSha256 = Hmac<Sha256>;
 
 const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
 const SANITY_DURATION: Duration = Duration::from_micros(10);
-const BLUETOOTH_FILE_CHUNK: usize = 8 * 1024;
+const BLUETOOTH_FILE_CHUNK: usize = 32 * 1024;
+const WIFI_FILE_CHUNK: usize = 512 * 1024;
 const BLUETOOTH_FINISH_BYTES: u64 = 64 * 1024;
 // Switching to Wi-Fi Direct/Hotspot takes several seconds; keep small remaining transfers on Bluetooth.
 const WIFI_DIRECT_MIN_REMAINING_BYTES: u64 = 512 * 1024;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
 
 #[derive(Debug, Clone)]
 pub enum OutboundPayload {
@@ -80,6 +82,7 @@ pub struct OutboundRequest {
     payload: OutboundPayload,
     completion_deadline: Option<Instant>,
     deferred_consent: Option<sharing_nearby::V1Frame>,
+    last_progress_emit: Option<Instant>,
 }
 
 impl OutboundRequest {
@@ -155,6 +158,7 @@ impl OutboundRequest {
             payload,
             completion_deadline: None,
             deferred_consent: None,
+            last_progress_emit: None,
         }
     }
 
@@ -1404,7 +1408,7 @@ impl OutboundRequest {
                                 None => break,
                             };
 
-                            info!("> Currently sending {:?}", curr_state.file_url);
+                            trace!("> Currently sending {:?}", curr_state.file_url);
                             if curr_state.bytes_transferred == curr_state.total_size {
                                 debug!("File {current} finished");
                                 self.update_state(
@@ -1425,10 +1429,11 @@ impl OutboundRequest {
                             let chunk_size = if self.upgrade.bluetooth && !self.upgrade.complete {
                                 BLUETOOTH_FILE_CHUNK
                             } else {
-                                512 * 1024
+                                WIFI_FILE_CHUNK
                             };
                             let mut buffer = vec![0u8; chunk_size];
                             let bytes_read = curr_state.file.as_ref().unwrap().read(&mut buffer)?;
+                            buffer.truncate(bytes_read);
 
                             (
                                 InternalFileInfo {
@@ -1443,10 +1448,8 @@ impl OutboundRequest {
                             )
                         };
 
-                        let sending_buffer = buffer[..bytes_read].to_vec();
-                        info!(
-                            "> File ready: {bytes_read} bytes && {} && left to send: {} with current offset: {}",
-                            sending_buffer.len(),
+                        trace!(
+                            "> File ready: {bytes_read} bytes && left to send: {} with current offset: {}",
                             curr_state.total_size - curr_state.bytes_transferred,
                             curr_state.bytes_transferred
                         );
@@ -1474,7 +1477,7 @@ impl OutboundRequest {
 									payload_chunk: Some(PayloadChunk {
 										offset: Some(curr_state.bytes_transferred),
 										flags: Some(0),
-										body: Some(buffer[..bytes_read].to_vec()),
+										body: Some(buffer),
 									}),
 									payload_header: Some(payload_header.clone()),
 									..Default::default()
@@ -1484,6 +1487,16 @@ impl OutboundRequest {
 						};
 
                         self.encrypt_and_send(&wrapper).await?;
+                        let file_finished =
+                            curr_state.bytes_transferred + bytes_read as i64 == curr_state.total_size;
+                        let now = Instant::now();
+                        let should_emit = file_finished
+                            || self.last_progress_emit.is_none_or(|last| {
+                                now.duration_since(last) >= PROGRESS_EMIT_INTERVAL
+                            });
+                        if should_emit {
+                            self.last_progress_emit = Some(now);
+                        }
                         self.update_state(
                             |e| {
                                 if let Some(mu) = e.transferred_files.get_mut(&current) {
@@ -1494,7 +1507,7 @@ impl OutboundRequest {
                                     tmd.ack_bytes += bytes_read as u64;
                                 }
                             },
-                            true,
+                            should_emit,
                         )
                         .await;
 

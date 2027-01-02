@@ -221,6 +221,12 @@ template $Window: Adw.ApplicationWindow {
                                     Adw.HeaderBar {
                                         show-title: false;
 
+                                        [start]
+                                        Button main_history_button {
+                                            icon-name: "document-open-recent-symbolic";
+                                            tooltip-text: _("Transfer History");
+                                        }
+
                                         [end]
                                         MenuButton {
                                             icon-name: "open-menu-symbolic";
@@ -272,7 +278,7 @@ template $Window: Adw.ApplicationWindow {
                                                     }
 
                                                     Label {
-                                                        label: _("Add, or drop a file to send");
+                                                        label: _("Drop files or folders, or press Ctrl+V to paste");
                                                         wrap: true;
                                                         justify: center;
                                                         styles ["home-description"]
@@ -637,6 +643,22 @@ Adw.PreferencesDialog preferences_dialog {
                     valign: center;
                     icon-name: "folder-symbolic";
                     tooltip-text: _("Pick download folder");
+
+                    styles [
+                        "flat",
+                    ]
+                }
+            }
+
+            Adw.ActionRow trusted_devices_row {
+                title: _("Trusted Devices");
+                subtitle: _("Auto-accept transfers from trusted devices");
+
+                [suffix]
+                Button trusted_devices_clear_button {
+                    valign: center;
+                    label: _("Clear");
+                    tooltip-text: _("Clear trusted devices");
 
                     styles [
                         "flat",

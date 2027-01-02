@@ -399,14 +399,47 @@ pub fn present_receive_transfer_ui(
                         .build();
                     info_box.append(&pincode_label);
 
+                    let trust_check = gtk::CheckButton::builder()
+                        .label(
+                            formatx!(
+                                gettext("Always trust {} (auto-accept)"),
+                                device_name.as_str()
+                            )
+                            .unwrap_or_else(|_| format!("Always trust {device_name}")),
+                        )
+                        .halign(gtk::Align::Center)
+                        .margin_top(4)
+                        .build();
+                    info_box.append(&trust_check);
+
                     consent_dialog.connect_response(
                         None,
                         clone!(
                             #[weak]
+                            win,
+                            #[weak]
                             receive_state,
+                            #[weak]
+                            trust_check,
+                            #[strong]
+                            device_name,
                             move |_, response_id| {
                                 match response_id {
                                     "accept" => {
+                                        if trust_check.is_active() && !device_name.is_empty() {
+                                            let settings = &win.imp().settings;
+                                            let mut trusted: Vec<String> = settings
+                                                .strv("trusted-devices")
+                                                .into_iter()
+                                                .map(|s| s.to_string())
+                                                .collect();
+                                            if !trusted.iter().any(|n| n == &device_name) {
+                                                trusted.push(device_name.clone());
+                                                let refs: Vec<&str> =
+                                                    trusted.iter().map(|s| s.as_str()).collect();
+                                                let _ = settings.set_strv("trusted-devices", refs);
+                                            }
+                                        }
                                         receive_state.set_user_action(Some(UserAction::ConsentAccept));
                                     }
                                     "decline" => {
@@ -499,11 +532,31 @@ pub fn present_receive_transfer_ui(
                             )),
                     );
 
-                    let auto_accept = std::env::var("RQS_AUTO_ACCEPT")
+                    let env_auto_accept = std::env::var("RQS_AUTO_ACCEPT")
                         .map(|v| v == "1" || v == "true")
                         .unwrap_or(false);
-                    if auto_accept {
-                        tracing::info!("Auto-accepting transfer due to RQS_AUTO_ACCEPT");
+                    let is_trusted_device = !device_name.is_empty()
+                        && win
+                            .imp()
+                            .settings
+                            .strv("trusted-devices")
+                            .iter()
+                            .any(|n| n.as_str() == device_name.as_str());
+                    if env_auto_accept || is_trusted_device {
+                        tracing::info!(
+                            device_name = %device_name,
+                            trusted = is_trusted_device,
+                            "Auto-accepting incoming transfer"
+                        );
+                        if is_trusted_device {
+                            win.imp().toast_overlay.add_toast(adw::Toast::new(
+                                &formatx!(
+                                    gettext("Auto-accepted transfer from {}"),
+                                    device_name.as_str()
+                                )
+                                .unwrap_or_else(|_| format!("Auto-accepted transfer from {device_name}")),
+                            ));
+                        }
                         receive_state.set_user_action(Some(UserAction::ConsentAccept));
                     } else {
                         consent_dialog.present(Some(&win));
@@ -614,6 +667,51 @@ pub fn present_receive_transfer_ui(
                         progress_dialog.close();
                     } else {
                         consent_dialog.close();
+                    }
+
+                    let hist_medium = event_msg
+                        .transport_medium()
+                        .unwrap_or("Wi-Fi LAN")
+                        .to_string();
+                    let hist_bytes = metadata.map(|m| m.total_bytes).unwrap_or_default();
+                    let hist_peer = event_msg.device_name();
+                    if let Some(text_data) = event_msg.transferred_text_data() {
+                        let cleaned = clean_text_payload(&text_data.0).to_string();
+                        crate::history::record_history(crate::history::HistoryEntry {
+                            timestamp: crate::history::now_timestamp(),
+                            direction: "received".into(),
+                            peer_name: hist_peer,
+                            summary: clean_preview_text_payload(&cleaned).to_string(),
+                            total_bytes: cleaned.len() as u64,
+                            medium: hist_medium,
+                            path: None,
+                            text: Some(cleaned),
+                        });
+                    } else if let Some(files) = event_msg.files() {
+                        let configured_dir = win.imp().settings.string("download-folder");
+                        let download_dir = if configured_dir.is_empty() {
+                            crate::utils::default_download_folder()
+                        } else {
+                            std::path::PathBuf::from(configured_dir.as_str())
+                        };
+                        let first_path = files.first().map(|f| {
+                            download_dir.join(f).to_string_lossy().into_owned()
+                        });
+                        let summary = if files.len() == 1 {
+                            files[0].clone()
+                        } else {
+                            format!("{} files", files.len())
+                        };
+                        crate::history::record_history(crate::history::HistoryEntry {
+                            timestamp: crate::history::now_timestamp(),
+                            direction: "received".into(),
+                            peer_name: hist_peer,
+                            summary,
+                            total_bytes: hist_bytes,
+                            medium: hist_medium,
+                            path: first_path,
+                            text: None,
+                        });
                     }
 
                     if let Some(text_data) = event_msg.transferred_text_data() {

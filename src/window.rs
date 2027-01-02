@@ -9,7 +9,7 @@ use ashpd::desktop::background::Background;
 use ashpd::desktop::notification::NotificationProxy;
 use formatx::formatx;
 use futures_lite::StreamExt;
-use gettextrs::{gettext, ngettext};
+use gettextrs::gettext;
 use gtk::gio::FILE_ATTRIBUTE_STANDARD_SIZE;
 use gtk::glib::clone;
 use gtk::{gdk, gio, glib};
@@ -109,6 +109,10 @@ mod imp {
         #[template_child]
         pub download_folder_pick_button: TemplateChild<gtk::Button>,
         #[template_child]
+        pub trusted_devices_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub trusted_devices_clear_button: TemplateChild<gtk::Button>,
+        #[template_child]
         pub run_in_background_switch: TemplateChild<adw::SwitchRow>,
         pub run_in_background_switch_handler_id: RefCell<Option<glib::SignalHandlerId>>,
         #[template_child]
@@ -125,6 +129,8 @@ mod imp {
         pub main_nav_page: TemplateChild<adw::NavigationPage>,
         #[template_child]
         pub main_nav_content: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub main_history_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub main_add_files_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -497,6 +503,43 @@ impl Window {
         imp.settings
             .bind("enable-tray-icon", &imp.tray_icon_switch.get(), "active")
             .build();
+
+        let refresh_trusted_devices = clone!(
+            #[weak]
+            imp,
+            move || {
+                let trusted = imp.settings.strv("trusted-devices");
+                if trusted.is_empty() {
+                    imp.trusted_devices_row
+                        .set_subtitle(&gettext("No trusted devices"));
+                    imp.trusted_devices_clear_button.set_sensitive(false);
+                } else {
+                    let names = trusted
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    imp.trusted_devices_row.set_subtitle(&names);
+                    imp.trusted_devices_clear_button.set_sensitive(true);
+                }
+            }
+        );
+        refresh_trusted_devices();
+        imp.settings.connect_changed(
+            Some("trusted-devices"),
+            clone!(
+                #[strong]
+                refresh_trusted_devices,
+                move |_, _| refresh_trusted_devices()
+            ),
+        );
+        imp.trusted_devices_clear_button.connect_clicked(clone!(
+            #[weak]
+            imp,
+            move |_| {
+                let _ = imp.settings.set_strv("trusted-devices", Vec::<&str>::new());
+            }
+        ));
 
         // TODO: The value of many preference options are only validated in the
         // UI, not outside of it.
@@ -1360,6 +1403,14 @@ impl Window {
     fn setup_main_page(&self) {
         let imp = self.imp();
 
+        imp.main_history_button.connect_clicked(clone!(
+            #[weak]
+            imp,
+            move |_| {
+                crate::history::present_history_dialog(&imp.obj());
+            }
+        ));
+
         imp.main_add_files_button.connect_clicked(clone!(
             #[weak]
             imp,
@@ -1867,23 +1918,10 @@ impl Window {
 
             false
         } else {
-            let file_count = files.len() + model.n_items() as usize;
-            imp.manage_files_header.set_title(
-                &formatx!(
-                    ngettext(
-                        // Translators: An e.g. "4 Files"
-                        "{} File",
-                        "{} Files",
-                        file_count as u32
-                    ),
-                    file_count
-                )
-                .unwrap_or_else(|_| "badly formatted locale string".into()),
-            );
-
             for file in &files {
                 model.append(file);
             }
+            widgets::update_manage_files_summary(&imp.manage_files_header, model);
 
             let Some(tag) = imp.main_nav_view.visible_page_tag() else {
                 return false;
@@ -1923,18 +1961,56 @@ impl Window {
         );
     }
 
+    fn expand_directory_files(dir: &std::path::Path, out: &mut Vec<gio::File>, depth: usize, limit: usize) {
+        if depth > 8 || out.len() >= limit {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<std::path::PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        paths.sort();
+        for path in paths {
+            if out.len() >= limit {
+                break;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                Self::expand_directory_files(&path, out, depth + 1, limit);
+            } else if meta.is_file() && meta.len() > 0 {
+                out.push(gio::File::for_path(&path));
+            }
+        }
+    }
+
     fn filter_added_files(model: &gio::ListStore, files: Vec<gio::File>) -> (Vec<gio::File>, bool) {
-        let files_len = files.len();
+        const MAX_EXPANDED_FILES: usize = 500;
+        let mut expanded = Vec::with_capacity(files.len());
+        for file in files {
+            let ftype = file.query_file_type(
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                gio::Cancellable::NONE,
+            );
+            if ftype == gio::FileType::Directory {
+                if let Some(path) = file.path() {
+                    Self::expand_directory_files(&path, &mut expanded, 0, MAX_EXPANDED_FILES);
+                }
+            } else if ftype == gio::FileType::Regular {
+                expanded.push(file);
+            }
+        }
+        let files_len = expanded.len();
 
         let mut already_included_count = 0usize;
-        let filtered_files = files
+        let filtered_files = expanded
             .into_iter()
-            .filter(|file| {
-                file.query_file_type(
-                    gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
-                    gio::Cancellable::NONE,
-                ) == gio::FileType::Regular
-            })
             .filter(|it| {
                 // Don't send 0 byte files
                 // Because the rqs_lib expect files
@@ -1962,7 +2038,7 @@ impl Window {
             })
             .collect::<Vec<_>>();
 
-        let is_already_in_model = already_included_count == files_len;
+        let is_already_in_model = files_len > 0 && already_included_count == files_len;
         (filtered_files, is_already_in_model)
     }
 

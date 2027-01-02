@@ -98,6 +98,7 @@ impl TcpServer {
                 r = self.tcp_listener.accept() => {
                     match r {
                         Ok((socket, remote_addr)) => {
+                            crate::connection::tune_tcp_stream(&socket);
                             trace!("{INNER_NAME}: new client: {remote_addr}");
                             let sender = self.sender.clone();
                             let token = ctk.clone();

@@ -41,5 +41,9 @@
     <key name="enable-tray-icon" type="b">
       <default>false</default>
     </key>
+    <key name="trusted-devices" type="as">
+      <default>[]</default>
+      <summary>Trusted devices allowed to auto-accept incoming transfers</summary>
+    </key>
   </schema>
 </schemalist>

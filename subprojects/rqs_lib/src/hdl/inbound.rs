@@ -48,6 +48,7 @@ type HmacSha256 = Hmac<Sha256>;
 const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
 const SANITY_DURATION: Duration = Duration::from_micros(10);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
 
 #[derive(Debug)]
 pub struct InboundRequest {
@@ -58,6 +59,7 @@ pub struct InboundRequest {
     receiver: Receiver<ChannelMessage>,
     deferred_consent: bool,
     next_keepalive: Option<Instant>,
+    last_progress_emit: Option<Instant>,
 }
 
 impl InboundRequest {
@@ -83,6 +85,7 @@ impl InboundRequest {
             receiver,
             deferred_consent: false,
             next_keepalive: None,
+            last_progress_emit: None,
         }
     }
 
@@ -822,7 +825,7 @@ impl InboundRequest {
                         }
                     }
                     payload_header::PayloadType::File => {
-                        info!("Processing PayloadType::File");
+                        trace!("Processing PayloadType::File");
                         let payload_id = header.id();
 
                         let file_internal = self
@@ -858,6 +861,16 @@ impl InboundRequest {
                                 .unwrap()
                                 .write_all_at(chunk.body(), current_offset as u64)?;
                             file_internal.bytes_transferred += chunk_size as i64;
+                            let file_done =
+                                file_internal.bytes_transferred >= file_internal.total_size;
+                            let now = Instant::now();
+                            let should_emit = file_done
+                                || self.last_progress_emit.is_none_or(|last| {
+                                    now.duration_since(last) >= PROGRESS_EMIT_INTERVAL
+                                });
+                            if should_emit {
+                                self.last_progress_emit = Some(now);
+                            }
 
                             self.update_state(
                                 |e| {
@@ -865,7 +878,7 @@ impl InboundRequest {
                                         tmd.ack_bytes += chunk_size as u64;
                                     }
                                 },
-                                true,
+                                should_emit,
                             )
                             .await;
                         } else if (chunk.flags() & 1) == 1 {

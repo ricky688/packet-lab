@@ -7,6 +7,7 @@ mod config;
 mod constants;
 mod dbus;
 mod ext;
+mod history;
 mod monitors;
 mod objects;
 mod p2p;

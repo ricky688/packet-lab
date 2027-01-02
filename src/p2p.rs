@@ -137,6 +137,22 @@ fn legacy_attempt_frequencies(requested: Option<i32>) -> Vec<i32> {
     }
 }
 
+async fn active_station_frequency(conn: &Connection, iface: &str) -> anyhow::Result<u32> {
+    let nm = NetworkManagerProxy::new(conn).await?;
+    for dev_path in nm.get_devices().await? {
+        let dev = zbus::Proxy::new(conn, NM_SERVICE, dev_path.clone(), "org.freedesktop.NetworkManager.Device").await?;
+        if dev.get_property::<String>("Interface").await.ok().as_deref() == Some(iface) {
+            let wifi = zbus::Proxy::new(conn, NM_SERVICE, dev_path, "org.freedesktop.NetworkManager.Device.Wireless").await?;
+            let ap_path = wifi.get_property::<OwnedObjectPath>("ActiveAccessPoint").await?;
+            if ap_path.as_str() != "/" {
+                let ap = zbus::Proxy::new(conn, NM_SERVICE, ap_path, "org.freedesktop.NetworkManager.AccessPoint").await?;
+                return Ok(ap.get_property::<u32>("Frequency").await?);
+            }
+        }
+    }
+    anyhow::bail!("No active access point for {iface}")
+}
+
 async fn connect_legacy_client(
     parent: String,
     req: rqs_lib::P2pUpgradeRequest,
@@ -582,6 +598,20 @@ impl WifiP2PController {
                 "org.freedesktop.NetworkManager.Device").await?;
             let name = device.get_property::<String>("Interface").await?;
             let parent = name.strip_prefix("p2p-dev-").context("Unknown P2P parent interface")?;
+            if let Some(peer_freq) = req.frequency.filter(|&f| f > 0) {
+                if let Ok(station_freq) = active_station_frequency(&self.conn, parent).await {
+                    let station_5g = station_freq >= 5000;
+                    let peer_5g = peer_freq >= 5000;
+                    if station_5g != peer_5g {
+                        tracing::warn!(
+                            parent,
+                            station_freq,
+                            peer_freq,
+                            "Cross-band Wi-Fi Direct join detected (station vs peer GO band mismatch); non-DBS radios may stall or fail"
+                        );
+                    }
+                }
+            }
             return connect_legacy_client(parent.to_owned(), req.clone()).await;
         }
         let device_name = req

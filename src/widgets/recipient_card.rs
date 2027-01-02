@@ -700,6 +700,50 @@ pub fn create_recipient_card(
                         result_label.set_visible(true);
                         result_label.set_label(&finished_text);
                         result_label.set_css_classes(&["accent"]);
+
+                        let hist_medium = event_msg
+                            .transport_medium()
+                            .unwrap_or("Wi-Fi LAN")
+                            .to_string();
+                        let hist_bytes = client_msg
+                            .metadata
+                            .as_ref()
+                            .map(|m| m.total_bytes)
+                            .unwrap_or_default();
+                        let hist_peer = model_item.device_name().to_string();
+                        if let Some((text, _)) = model_item.imp().text.borrow().as_ref() {
+                            crate::history::record_history(crate::history::HistoryEntry {
+                                timestamp: crate::history::now_timestamp(),
+                                direction: "sent".into(),
+                                peer_name: hist_peer,
+                                summary: text.lines().next().unwrap_or_default().chars().take(60).collect(),
+                                total_bytes: text.len() as u64,
+                                medium: hist_medium,
+                                path: None,
+                                text: Some(text.clone()),
+                            });
+                        } else {
+                            let files = model_item.imp().files.borrow();
+                            let first_path = files.first().cloned();
+                            let summary = if files.len() == 1 {
+                                std::path::Path::new(&files[0])
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| finished_text.clone())
+                            } else {
+                                format!("{} files", files.len())
+                            };
+                            crate::history::record_history(crate::history::HistoryEntry {
+                                timestamp: crate::history::now_timestamp(),
+                                direction: "sent".into(),
+                                peer_name: hist_peer,
+                                summary,
+                                total_bytes: hist_bytes,
+                                medium: hist_medium,
+                                path: first_path,
+                                text: None,
+                            });
+                        }
                     }
                 };
             }

@@ -6,6 +6,34 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(target_os = "linux")]
+const TCP_SOCKET_BUFFER_BYTES: libc::c_int = 1024 * 1024;
+
+pub(crate) fn tune_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let val = TCP_SOCKET_BUFFER_BYTES;
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&val as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&val as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
 
 /// An explicit local route for one peer; all other peers retain system routing.
 #[derive(Clone)]
@@ -169,7 +197,7 @@ impl Connector {
                     socket.bind_device(Some(route.interface.as_bytes()))?;
                     // Never retry this peer through a different route after binding fails.
                     let stream = socket.connect(SocketAddr::V4(peer)).await?;
-                    let _ = stream.set_nodelay(true);
+                    tune_tcp_stream(&stream);
                     debug!(
                         "Local sharing TCP: {} -> {} via {}",
                         stream.local_addr()?,
@@ -188,7 +216,7 @@ impl Connector {
                             let bound = false;
                             if bound {
                                 if let Ok(stream) = socket.connect(SocketAddr::V4(peer)).await {
-                                    let _ = stream.set_nodelay(true);
+                                    tune_tcp_stream(&stream);
                                     debug!(
                                         "Auto-bound local sharing TCP: {} -> {} via {}",
                                         stream.local_addr()?,
@@ -203,7 +231,7 @@ impl Connector {
                 }
             }
             let stream = TcpStream::connect(addr).await?;
-            let _ = stream.set_nodelay(true);
+            tune_tcp_stream(&stream);
             Ok(stream)
         };
         timeout(CONNECT_TIMEOUT, attempt).await.map_err(|_| {
